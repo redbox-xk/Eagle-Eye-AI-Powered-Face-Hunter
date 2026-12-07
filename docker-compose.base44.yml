@@ -1,0 +1,97 @@
+# Base44 development stack for PROJECT AURA-EAGLE.
+#
+# Single origin: the Vite dev server on host port 3000 proxies /api and /ws to
+# the FastAPI backend (port 8000, same container). The frontend calls relative
+# paths and opens its WebSocket on location.host, so one origin is required.
+# Both processes run in one container because frontend/vite.config.ts hardcodes
+# the proxy target to http://localhost:8000.
+name: app
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: on-failure
+    environment:
+      POSTGRES_USER: aura
+      POSTGRES_PASSWORD: aura
+      POSTGRES_DB: aura
+    volumes:
+      - aura_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aura -d aura"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build:
+      context: ${BASE44_PROJECT_ROOT}
+      dockerfile: Dockerfile.base44
+    restart: on-failure
+    working_dir: /app
+    environment:
+      - DATABASE_URL=postgresql://aura:aura@db:5432/aura
+      # Make Node resolve "localhost" to 127.0.0.1 so the Vite proxy reaches uvicorn.
+      - NODE_OPTIONS=--dns-result-order=ipv4first
+      - PYTHONUNBUFFERED=1
+      - BASE44_PREVIEW_MODE
+    volumes:
+      - ${BASE44_PROJECT_ROOT}:/app
+      # Keep installed dependencies out of the bind mount (and out of git).
+      - frontend_node_modules:/app/frontend/node_modules
+    ports:
+      - "3000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+    command:
+      - sh
+      - -ec
+      - |
+        # Install frontend deps into the node_modules volume. package-lock.json
+        # records Replit's private mirror (package-firewall.replit.local), which
+        # does not resolve here, so the lockfile is sanitized into a throwaway
+        # directory and never written back to the source tree.
+        if [ ! -f /app/frontend/node_modules/.base44-installed ]; then
+          mkdir -p /tmp/base44-frontend
+          cp /app/frontend/package.json /app/frontend/package-lock.json /tmp/base44-frontend/
+          sed -i 's#http://package-firewall.replit.local/npm/#https://registry.npmjs.org/#g' \
+            /tmp/base44-frontend/package-lock.json
+          cd /tmp/base44-frontend
+          npm ci --no-audit --no-fund --registry=https://registry.npmjs.org/
+          cp -a /tmp/base44-frontend/node_modules/. /app/frontend/node_modules/
+          touch /app/frontend/node_modules/.base44-installed
+        fi
+
+        # Vite config wrapper (generated at startup, never written to the repo):
+        # the source config sets server.allowedHosts to the invalid value 'all',
+        # which blocks the sandbox preview host. The wrapper loads the source
+        # config unchanged and only widens allowedHosts.
+        mkdir -p /tmp/base44-vite
+        cat > /tmp/base44-vite/vite.config.mjs <<'EOF'
+        import base from "/app/frontend/vite.config.ts"
+        export default {
+          ...base,
+          root: "/app/frontend",
+          server: { ...(base.server || {}), allowedHosts: true },
+        }
+        EOF
+
+        cd /app
+        python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload --log-level info &
+        exec npm --prefix /app/frontend run dev -- \
+          --config /tmp/base44-vite/vite.config.mjs --host 0.0.0.0 --port 5000
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:5000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          && node -e "fetch('http://127.0.0.1:8000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 180s
+
+volumes:
+  aura_pgdata:
+  frontend_node_modules:
